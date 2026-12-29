@@ -29,7 +29,7 @@ def create_app(config: dict | None = None) -> Flask:
     if len(app.config["JWT_SECRET"]) < 32:
         raise RuntimeError("JWT_SECRET phải có ít nhất 32 ký tự")
 
-    # Nginx là proxy duy nhất phía trước và luôn ghi đè các header này.
+    # Chỉ máy Nginx kết nối được tới ứng dụng, và nó luôn ghi đè các header này.
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
     db.init_app(app)

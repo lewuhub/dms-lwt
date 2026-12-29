@@ -1,6 +1,6 @@
 # DMS đa công ty (multi-tenant)
 
-API Flask + PostgreSQL, chạy bằng Gunicorn sau Nginx trên Ubuntu 24.04. Mỗi lần đẩy lên `main`,
+API Flask + PostgreSQL, chạy bằng Gunicorn trên Ubuntu 24.04, phía sau một máy Nginx riêng. Mỗi lần đẩy lên `main`,
 GitHub Actions chạy test rồi deploy về VPS; bản mới không khoẻ thì tự quay lại bản trước.
 
 ## Chạy trên máy phát triển
@@ -42,10 +42,13 @@ ssh-keygen -t ed25519 -N '' -C github-actions -f dms_ci
 
 ```bash
 sudo DOMAIN=dms.congty.vn \
+     PROXY_IP=<IP máy Nginx> \
      REPO_URL=git@github.com:lewuhub/dms-lwt.git \
      CI_PUBLIC_KEY="$(cat dms_ci.pub)" \
      bash deploy/setup-vps.sh
 ```
+
+Ứng dụng nghe ở cổng 8000 (đổi bằng `APP_PORT`) và chỉ nhận kết nối từ `PROXY_IP`.
 
 Script in ra một khoá công khai của VPS. Thêm vào GitHub: **Settings → Deploy keys**, không bật
 quyền ghi.
@@ -66,14 +69,16 @@ Xong thì xoá tệp `dms_ci` khỏi máy.
 **4. Deploy lần đầu**: đẩy một commit lên `main`, hoặc trên VPS chạy
 `sudo -u deploy dms-deploy <mã commit đầy đủ>`.
 
-**5. Tạo công ty đầu tiên và bật HTTPS**:
+**5. Tạo công ty đầu tiên**:
 
 ```bash
 sudo -u deploy dms-manage create-tenant --slug demo --name "Công ty Demo" --plan basic
-sudo certbot --nginx -d dms.congty.vn
 ```
 
-Mở cổng 80, 443 và cổng SSH trên tường lửa. Không mở 5432.
+**6. Máy Nginx**: chép `/opt/dms/nginx-dms.conf` từ VPS sang `/etc/nginx/conf.d/dms.conf`, chạy
+`nginx -t && systemctl reload nginx`, rồi bật HTTPS theo cách đang dùng trên máy đó. Tệp này giả định
+máy Nginx nhận trực tiếp kết nối của người dùng; nếu phía trước còn proxy khác thì phải lấy IP thật
+bằng module `realip`, nếu không giới hạn tần suất sẽ tính chung cho mọi người.
 
 ## Vận hành
 
@@ -87,8 +92,8 @@ Mở cổng 80, 443 và cổng SSH trên tường lửa. Không mở 5432.
   CSDL, nên `worker × luồng` phải nhỏ hơn `max_connections` của PostgreSQL (100).
 - Rollback **không** hoàn tác migration. Migration phải tương thích với bản đang chạy: thêm cột
   trước, xoá cột ở lần deploy sau.
-- `dms-deploy`, unit systemd và Nginx được cài một lần. Sửa chúng trong `deploy/` thì chạy lại
-  `setup-vps.sh`; riêng Nginx phải sửa tay ở `/etc/nginx/sites-available/dms` vì certbot đã sửa tệp đó.
+- `dms-deploy` và unit systemd được cài một lần. Sửa chúng trong `deploy/` thì chạy lại
+  `setup-vps.sh` (ứng dụng ngừng vài giây). Sửa `deploy/nginx.conf` thì phải cập nhật tay ở máy Nginx.
 - Chưa có sao lưu CSDL tự động. Cần đặt trước khi có dữ liệu thật.
 
 ## Quy tắc khi thêm tính năng

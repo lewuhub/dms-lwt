@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # Chuẩn bị VPS Ubuntu 24.04 (chạy lại nhiều lần được, không ghi đè mật khẩu đã tạo):
-#   sudo DOMAIN=dms.example.com REPO_URL=git@github.com:lewuhub/dms-lwt.git \
+# Nginx nằm ở máy khác (PROXY_IP); chỉ máy đó được kết nối tới cổng ứng dụng.
+#   sudo DOMAIN=dms.example.com PROXY_IP=10.0.0.2 REPO_URL=git@github.com:lewuhub/dms-lwt.git \
 #        CI_PUBLIC_KEY="ssh-ed25519 AAAA... github-actions" bash deploy/setup-vps.sh
 set -euo pipefail
 
 [[ $EUID -eq 0 ]] || { echo "Cần chạy bằng sudo" >&2; exit 1; }
-: "${DOMAIN:?Thiếu DOMAIN}" "${REPO_URL:?Thiếu REPO_URL}" "${CI_PUBLIC_KEY:?Thiếu CI_PUBLIC_KEY}"
+: "${DOMAIN:?Thiếu DOMAIN}" "${PROXY_IP:?Thiếu PROXY_IP}" "${REPO_URL:?Thiếu REPO_URL}" "${CI_PUBLIC_KEY:?Thiếu CI_PUBLIC_KEY}"
 [[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "DOMAIN không hợp lệ" >&2; exit 1; }
 [[ "$CI_PUBLIC_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+(\ [A-Za-z0-9@._-]+)?$ ]] ||
     { echo "CI_PUBLIC_KEY phải là khoá công khai ed25519 trên một dòng" >&2; exit 1; }
+[[ "$PROXY_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo "PROXY_IP phải là IPv4" >&2; exit 1; }
+APP_PORT="${APP_PORT:-8000}"
+[[ "$APP_PORT" =~ ^[0-9]{4,5}$ ]] || { echo "APP_PORT không hợp lệ" >&2; exit 1; }
 here="$(cd "$(dirname "$0")" && pwd)"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -yq python3-venv git curl openssh-client nginx postgresql certbot python3-certbot-nginx
+apt-get install -yq python3-venv git curl openssh-client postgresql
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' ||
     { echo "Cần Python 3.12+ (Ubuntu 24.04)" >&2; exit 1; }
 
@@ -72,23 +76,38 @@ key=/home/deploy/.ssh/id_ed25519
 printf 'Host github.com\n    StrictHostKeyChecking accept-new\n' >/home/deploy/.ssh/config
 chown deploy:deploy /home/deploy/.ssh/config
 
-# Certbot sửa file này khi bật HTTPS, nên chỉ tạo lần đầu.
-site=/etc/nginx/sites-available/dms
-[[ -f $site ]] || sed "s/__DOMAIN__/$DOMAIN/" "$here/nginx.conf" >"$site"
-ln -sfn "$site" /etc/nginx/sites-enabled/dms
+# Mở thêm cổng TCP cho máy Nginx. Danh sách IP do systemd chặn ở mức nhân, không cần sửa
+# tường lửa nên không có nguy cơ khoá mất SSH.
+install -d -m 755 /etc/systemd/system/dms.socket.d
+cat >/etc/systemd/system/dms.socket.d/proxy.conf <<UNIT
+[Socket]
+ListenStream=0.0.0.0:$APP_PORT
+IPAddressDeny=any
+IPAddressAllow=localhost $PROXY_IP
+UNIT
 
 systemctl daemon-reload
-systemctl enable --now dms.socket
-systemctl enable dms.service
-nginx -t && systemctl reload nginx
+systemctl enable dms.socket dms.service
+# Socket đang chạy không nhận cấu hình mới nếu dịch vụ còn giữ nó: dừng dịch vụ trước.
+was_active=no
+systemctl is-active --quiet dms.service && was_active=yes
+systemctl stop dms.service dms.socket
+systemctl start dms.socket
+[[ $was_active == no ]] || systemctl start dms.service
+
+# Cấu hình để chép sang máy Nginx, điền sẵn địa chỉ của máy này.
+my_ip="$(ip -4 route get "$PROXY_IP" | sed -n 's/.* src \([0-9.]*\).*/\1/p')"
+sed -e "s/__DOMAIN__/$DOMAIN/" -e "s/__UPSTREAM__/$my_ip:$APP_PORT/" \
+    "$here/nginx.conf" >/opt/dms/nginx-dms.conf
 
 cat <<MSG
 
-Xong. Nếu repo ở chế độ riêng tư, thêm khoá sau vào GitHub
+Xong. Ứng dụng nhận kết nối tại $my_ip:$APP_PORT, chỉ từ $PROXY_IP.
+
+Nếu repo ở chế độ riêng tư, thêm khoá sau vào GitHub
 (Settings > Deploy keys, KHÔNG bật quyền ghi):
 
 $(cat $key.pub)
 
-Bật HTTPS sau khi tên miền đã trỏ về máy này:
-  certbot --nginx -d $DOMAIN
+Cấu hình cho máy Nginx: /opt/dms/nginx-dms.conf
 MSG
