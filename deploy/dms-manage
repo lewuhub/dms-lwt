@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Lệnh quản trị trên bản đang chạy: sudo -u deploy dms-manage create-tenant --slug ... --name ...
+set -euo pipefail
+set -a
+# shellcheck source=/dev/null
+source /etc/dms/migrate.env
+set +a
+cd /opt/dms/current
+exec .venv/bin/python -m app.cli "$@"

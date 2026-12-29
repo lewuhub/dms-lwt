@@ -1,0 +1,12 @@
+[Unit]
+Description=Socket cho DMS (systemd giu socket nen request cho trong hang doi khi restart)
+
+[Socket]
+ListenStream=/run/dms/dms.sock
+SocketUser=www-data
+SocketGroup=deploy
+SocketMode=0660
+Backlog=2048
+
+[Install]
+WantedBy=sockets.target

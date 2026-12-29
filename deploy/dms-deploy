@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Triển khai một commit của nhánh main. GitHub Actions gọi qua SSH; có thể chạy tay:
+#   sudo -u deploy dms-deploy <commit 40 ký tự>
+#   sudo -u deploy dms-deploy rollback
+# Khoá SSH của GitHub Actions bị ép chỉ chạy được đúng lệnh này.
+set -euo pipefail
+
+BASE="${DMS_BASE:-/opt/dms}"
+MIGRATE_ENV="${DMS_MIGRATE_ENV:-/etc/dms/migrate.env}"
+SOCKET="${DMS_SOCKET:-/run/dms/dms.sock}"
+RESTART="${DMS_RESTART:-sudo -n /usr/bin/systemctl restart dms.service}"
+KEEP=5
+
+target="${SSH_ORIGINAL_COMMAND:-${1:-}}"
+if [[ ! "$target" =~ ^([0-9a-f]{40}|rollback)$ ]]; then
+    echo "Cách dùng: dms-deploy <commit 40 ký tự>|rollback" >&2
+    exit 2
+fi
+
+exec 9>"$BASE/deploy.lock"
+flock -w 600 9 || { echo "Một lần deploy khác đang chạy" >&2; exit 1; }
+
+# shellcheck source=/dev/null
+source "$BASE/repo.env" # REPO_URL
+
+activate() { # đổi symlink nguyên tử rồi khởi động lại
+    ln -sfn "releases/$1" "$BASE/current.new"
+    mv -T "$BASE/current.new" "$BASE/current"
+    $RESTART
+}
+
+healthy() { # đúng phiên bản mới đang chạy, CSDL kết nối được, RLS có hiệu lực
+    local body=""
+    for _ in $(seq 30); do
+        body="$(curl -s --max-time 3 --unix-socket "$SOCKET" http://localhost/readyz || true)"
+        if [[ "$body" == *'"status":"ok"'* && "$body" == *"$1"* ]]; then return 0; fi
+        sleep 1
+    done
+    echo "Phản hồi /readyz cuối cùng: $body" >&2
+    return 1
+}
+
+previous=""
+[[ -L "$BASE/current" ]] && previous="$(basename "$(readlink "$BASE/current")")"
+
+if [[ "$target" == rollback ]]; then
+    [[ -s "$BASE/previous" ]] || { echo "Chưa có bản trước để quay lại" >&2; exit 1; }
+    sha="$(<"$BASE/previous")"
+    [[ -d "$BASE/releases/$sha" ]] || { echo "Bản $sha đã bị dọn" >&2; exit 1; }
+else
+    sha="$target"
+    if [[ -d "$BASE/repo.git" ]]; then
+        git -C "$BASE/repo.git" remote set-url origin "$REPO_URL"
+        git -C "$BASE/repo.git" fetch --quiet --prune origin '+refs/heads/main:refs/heads/main'
+    else
+        git clone --quiet --bare --single-branch --branch main "$REPO_URL" "$BASE/repo.git"
+    fi
+    git -C "$BASE/repo.git" merge-base --is-ancestor "$sha" main ||
+        { echo "Commit $sha không thuộc nhánh main" >&2; exit 1; }
+
+    release="$BASE/releases/$sha"
+    if [[ ! -f "$release/RELEASE" ]]; then # RELEASE ghi sau cùng: có nghĩa là bản build hoàn chỉnh
+        rm -rf "$release"
+        mkdir -p "$release"
+        git -C "$BASE/repo.git" archive "$sha" | tar -x -C "$release"
+        python3 -m venv "$release/.venv"
+        "$release/.venv/bin/pip" install --quiet --disable-pip-version-check \
+            -r "$release/requirements.txt"
+        "$release/.venv/bin/python" -m compileall -q "$release/app"
+        echo "$sha" >"$release/RELEASE"
+    fi
+
+    echo "Chạy migration"
+    (
+        set -a
+        # shellcheck source=/dev/null
+        source "$MIGRATE_ENV"
+        set +a
+        cd "$release"
+        .venv/bin/alembic upgrade head
+    )
+fi
+
+echo "Kích hoạt $sha"
+if activate "$sha" && healthy "$sha"; then
+    [[ -n "$previous" && "$previous" != "$sha" ]] && echo "$previous" >"$BASE/previous"
+    # Giữ KEEP bản mới nhất, không bao giờ xoá bản đang chạy và bản trước đó.
+    find "$BASE/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -rn |
+        awk -v k="$KEEP" 'NR > k { print $2 }' | while read -r old; do
+        [[ "$old" == "$sha" || "$old" == "$(cat "$BASE/previous" 2>/dev/null)" ]] ||
+            rm -rf "${BASE:?}/releases/$old"
+    done
+    echo "Deploy thành công: $sha"
+else
+    echo "Bản $sha không khoẻ" >&2
+    if [[ -n "$previous" && "$previous" != "$sha" ]]; then
+        echo "Quay lại $previous" >&2
+        if activate "$previous" && healthy "$previous"; then
+            echo "Đã quay lại $previous" >&2
+        else
+            echo "QUAY LẠI THẤT BẠI: cần xử lý thủ công" >&2
+        fi
+    fi
+    exit 1
+fi
